@@ -1,7 +1,8 @@
 //! Code generation for the `statechart!` macro.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
+use syn::spanned::Spanned;
 use syn::Ident;
 
 use crate::ir::{HandlerKindIr, Ir, StateIr, TriggerIr, VariantKind};
@@ -83,7 +84,7 @@ fn compute_chart_hash(ir: &Ir) -> u64 {
     }
     feed(&[0xfb]); // separator: actions → events
     for e in &ir.event_variants {
-        feed(e.name.to_string().as_bytes());
+        feed(e.display().as_bytes());
     }
     h
 }
@@ -353,10 +354,17 @@ fn compute_event_dispatch(ir: &Ir) -> Vec<(u16, Vec<u16>, Option<u16>)> {
     let mut out = Vec::with_capacity(n_states * n_events);
     for state in 0..n_states {
         for event_id in 0..n_events as u16 {
+            let nested = &ir.event_variants[event_id as usize].nested_variant;
             let mut cur = Some(state as u16);
             let mut resolved: Option<(u16, Vec<u16>, Option<u16>)> = None;
             while let Some(s) = cur {
-                if let Some((actions, target)) = per_state[s as usize].get(&event_id) {
+                let handlers = &per_state[s as usize];
+                let matched = handlers.get(&event_id).or_else(|| {
+                    nested
+                        .as_ref()
+                        .and_then(|nested| handlers.get(&nested.fallback_id))
+                });
+                if let Some((actions, target)) = matched {
                     resolved = Some((s, actions.clone(), *target));
                     break;
                 }
@@ -552,7 +560,9 @@ fn render_state(
     // Handlers (summary)
     for h in &s.handlers {
         let trig = match &h.trigger {
-            crate::ir::TriggerIr::Event(_, name, _) => format!("on({})", name),
+            crate::ir::TriggerIr::Event(id, _, _) => {
+                format!("on({})", ir.event_variants[*id as usize].display())
+            }
             crate::ir::TriggerIr::Duration(tid) => {
                 let d = &ir.duration_triggers[*tid as usize];
                 let verb = if d.repeat { "every" } else { "after" };
@@ -880,7 +890,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
         .enumerate()
         .map(|(i, v)| {
             let eid = i as u16;
-            let nm = v.name.to_string();
+            let nm = v.display();
             quote! { #eid => #nm, }
         })
         .collect();
@@ -925,7 +935,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
         .enumerate()
         .map(|(i, v)| {
             let eid = i as u16;
-            let s = format!("event:{}", v.name);
+            let s = format!("event:{}", v.display());
             quote! { #eid => #s, }
         })
         .collect();
@@ -1582,13 +1592,19 @@ pub fn generate(ir: &Ir) -> TokenStream {
             quote! { #i => #repeat, }
         })
         .collect::<Vec<_>>();
-    let event_variant_arms = ir
-        .event_variants
-        .iter()
-        .enumerate()
+    // Match nested variants before the catch-all for their outer variant.
+    let mut event_variants: Vec<_> = ir.event_variants.iter().enumerate().collect();
+    event_variants.sort_by_key(|(_, variant)| variant.nested_variant.is_none());
+    let event_variant_arms = event_variants
+        .into_iter()
         .map(|(i, v)| {
             let i = i as u16;
             let name = &v.name;
+            if let Some(nested) = &v.nested_variant {
+                let path = &nested.path;
+                let pat = quote_spanned! {path.span()=> #ev_ty::#name(#path) };
+                return quote! { #[deny(unreachable_patterns)] #pat => #i, };
+            }
             let pat = match v.kind {
                 VariantKind::Unit => quote! { #ev_ty::#name },
                 VariantKind::Tuple => quote! { #ev_ty::#name(..) },

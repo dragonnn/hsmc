@@ -150,6 +150,11 @@ For nested-state hierarchies, `emit(...)`, `terminate`, and
   its fields right in the chart: `on(PacketRx { rssi: i16 }) =>
   record_packet;`. The compiler type-checks the binding against your
   event enum.
+- **Nested enum variants.** For an event variant with one enum field,
+  `on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;` matches that value.
+  Within each state, the nested match takes precedence over a handler
+  for the whole `SelectSet` variant. The search still starts at the
+  innermost active state.
 - **Timers as first-class triggers.** `on(after 5s) => Next;` for a
   one-shot, `on(every 100ms) => tick;` for periodic. Armed when the
   declaring state is entered, cancelled when it's exited — no

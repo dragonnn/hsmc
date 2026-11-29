@@ -2,7 +2,7 @@
 
 use proc_macro2::Span;
 use syn::parse::{Parse, ParseStream};
-use syn::{braced, parenthesized, token, Expr, Ident, Token, Type};
+use syn::{braced, parenthesized, token, Expr, Ident, Path, Token, Type};
 
 pub struct StatechartInput {
     pub name: Ident,
@@ -101,7 +101,7 @@ pub enum HandlerKind {
 pub enum Trigger {
     Event {
         variant: Ident,
-        payload: Option<EventPayload>,
+        event_match: EventMatch,
     },
     /// An arbitrary expression evaluating to `core::time::Duration`, together
     /// with a human-readable key for dedup/diagnostics. `repeat` means the
@@ -112,6 +112,13 @@ pub enum Trigger {
         span: Span,
         repeat: bool,
     },
+}
+
+#[derive(Clone)]
+pub enum EventMatch {
+    Variant,
+    Bind(EventPayload),
+    NestedVariant(Path),
 }
 
 /// Typed payload bindings attached to an event-variant trigger.
@@ -360,6 +367,7 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
     //   `Variant`                  — unit
     //   `Variant { a: T, b: U }`   — struct-style payload binding
     //   `Variant(a: T, b: U)`      — tuple-style payload binding
+    //   `Variant(Inner::Value)`    — match a single-field tuple variant
     if input.peek(Ident) {
         let fork = input.fork();
         if let Ok(id) = fork.parse::<Ident>() {
@@ -386,7 +394,7 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
     if input.is_empty() {
         return Ok(Trigger::Event {
             variant,
-            payload: None,
+            event_match: EventMatch::Variant,
         });
     }
 
@@ -396,7 +404,7 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
         let fields = parse_typed_fields(&inner)?;
         return Ok(Trigger::Event {
             variant,
-            payload: Some(EventPayload {
+            event_match: EventMatch::Bind(EventPayload {
                 kind: PayloadKind::Struct,
                 fields,
             }),
@@ -406,13 +414,24 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
     if input.peek(token::Paren) {
         let inner;
         parenthesized!(inner in input);
-        let fields = parse_typed_fields(&inner)?;
+        let event_match = if inner.peek(Token![::]) || inner.peek2(Token![::]) {
+            let path = inner.call(Path::parse_mod_style)?;
+            if inner.peek(Token![,]) {
+                inner.parse::<Token![,]>()?;
+            }
+            if !inner.is_empty() {
+                return Err(inner.error("expected a single nested enum variant path"));
+            }
+            EventMatch::NestedVariant(path)
+        } else {
+            EventMatch::Bind(EventPayload {
+                kind: PayloadKind::Tuple,
+                fields: parse_typed_fields(&inner)?,
+            })
+        };
         return Ok(Trigger::Event {
             variant,
-            payload: Some(EventPayload {
-                kind: PayloadKind::Tuple,
-                fields,
-            }),
+            event_match,
         });
     }
 

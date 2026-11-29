@@ -105,24 +105,22 @@ pub fn validate(ir: &Ir) -> syn::Result<()> {
         // target (if present) must be declared after every action handler
         // on the same trigger — so the grammar's left-to-right reading
         // matches execution order (actions first, then transition).
-        let mut trig_txn_seen: HashMap<String, usize> = HashMap::new();
-        let mut trig_last_action_idx: HashMap<String, usize> = HashMap::new();
+        let mut trig_txn_seen = HashMap::new();
+        let mut trig_last_action_idx = HashMap::new();
         for h in &s.handlers {
-            let key = match &h.trigger {
-                TriggerIr::Event(_, i, _) => format!("ev:{}", i),
-                TriggerIr::Duration(id) => format!("dur:{}", id),
-            };
-            let trig_display = match &h.trigger {
-                TriggerIr::Event(_, i, _) => i.to_string(),
-                TriggerIr::Duration(id) => ir.duration_triggers[*id as usize].key.clone(),
-            };
-            let trig_span = match &h.trigger {
-                TriggerIr::Event(_, i, _) => i.span(),
-                TriggerIr::Duration(id) => ir.duration_triggers[*id as usize].span,
+            let (key, trig_display, trig_span) = match &h.trigger {
+                TriggerIr::Event(id, variant, _) => {
+                    let display = ir.event_variants[*id as usize].display();
+                    ((false, *id), display, variant.span())
+                }
+                TriggerIr::Duration(id) => {
+                    let duration = &ir.duration_triggers[*id as usize];
+                    ((true, *id), duration.key.clone(), duration.span)
+                }
             };
             match &h.kind {
                 HandlerKindIr::Transition(target, _) => {
-                    if let Some(_prev) = trig_txn_seen.insert(key.clone(), h.decl_index) {
+                    if let Some(_prev) = trig_txn_seen.insert(key, h.decl_index) {
                         return Err(syn::Error::new(
                             trig_span,
                             format!(

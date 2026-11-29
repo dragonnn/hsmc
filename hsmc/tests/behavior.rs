@@ -2341,3 +2341,74 @@ mod b5_no_events {
         assert_eq!(m.context().logs(), ["a_exit", "b_entry"]);
     }
 }
+
+mod nested_event_variants {
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    pub enum PidSet {
+        IgnitionOn,
+        IgnitionOff,
+        Charging,
+        None,
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum Ev {
+        SelectSet(PidSet),
+    }
+
+    statechart! {
+        Obd2 {
+            context: TestCtx;
+            events: Ev;
+            default(Parked);
+
+            state Parked {
+                default(Sleep);
+                on(SelectSet(PidSet::IgnitionOff)) => Sleep;
+
+                state Sleep {
+                    on(SelectSet(set: PidSet)) => record_unhandled;
+                    on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;
+                    on(SelectSet(PidSet::Charging,)) => Charging;
+                }
+                state Charging {
+                    on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;
+                }
+                state IgnitionOn { entry: entered; }
+            }
+        }
+    }
+
+    impl Obd2SleepActions for Obd2ActionContext<'_> {
+        fn record_unhandled(&mut self, set: PidSet) {
+            self.log.push(format!("{set:?}"));
+        }
+    }
+
+    impl Obd2IgnitionOnActions for Obd2ActionContext<'_> {
+        fn entered(&mut self) {}
+    }
+
+    #[test]
+    fn nested_matches_use_state_local_fallback_and_bubbling() {
+        let mut machine = Obd2::new(TestCtx::default());
+        machine.step(Duration::ZERO);
+        assert_eq!(machine.current_state(), Obd2State::Sleep);
+
+        for (set, expected_state) in [
+            (PidSet::IgnitionOff, Obd2State::Sleep),
+            (PidSet::Charging, Obd2State::Charging),
+            (PidSet::None, Obd2State::Charging),
+            (PidSet::IgnitionOn, Obd2State::IgnitionOn),
+            (PidSet::IgnitionOff, Obd2State::Sleep),
+            (PidSet::IgnitionOn, Obd2State::IgnitionOn),
+        ] {
+            machine.send(Ev::SelectSet(set)).unwrap();
+            machine.step(Duration::ZERO);
+            assert_eq!(machine.current_state(), expected_state);
+        }
+        assert_eq!(machine.context().logs(), ["IgnitionOff"]);
+    }
+}
