@@ -2222,6 +2222,18 @@ mod t8_2 {
         assert_eq!(m.current_state(), T82State::Yellow);
         assert!(!m.context().logs().contains(&"green_on"));
     }
+
+    #[test]
+    fn queued_event_precedes_expired_timer() {
+        let mut m = T82::new(TestCtx::default());
+        m.step(Duration::ZERO);
+        m.send(Ev::Interrupt).unwrap();
+
+        m.step(Duration::from_secs(5));
+
+        assert_eq!(m.current_state(), T82State::Yellow);
+        assert_eq!(m.context().logs(), ["yellow_on"]);
+    }
 }
 
 // ---- B1: emit_or_panic convenience (§12.1) ----

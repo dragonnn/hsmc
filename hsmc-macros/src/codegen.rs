@@ -1821,6 +1821,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                 ::tokio::pin!(sleep);
                 let rx = self.__tokio_rx.as_mut().expect("tokio channel");
                 ::tokio::select! {
+                    biased;
                     maybe_ev = rx.recv() => {
                         match maybe_ev {
                             Some(ev) => { let _ = self.queue.push_back(ev); }
@@ -2767,6 +2768,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             /// Advance the machine by `elapsed` wall-clock time. Returns the
             /// duration until the next timer fires, or `None` if the machine
             /// has no live timers (§4.4).
+            /// A queued event takes precedence over an expired timer.
             ///
             /// Under the `tokio` or `embassy` feature, `step()` is `async`
             /// because action methods are `async fn` and must be `.await`ed
@@ -2783,8 +2785,6 @@ pub fn generate(ir: &Ir) -> TokenStream {
                 }
 
                 #timer_decrement_call
-
-                #timer_pop_block_sync
 
                 if let Some(ev) = self.queue.pop_front() {
                     let __ev_id = __event_to_id(&ev);
@@ -2834,6 +2834,8 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     return #timer_min_remaining_expr;
                 }
 
+                #timer_pop_block_sync
+
                 #timer_min_remaining_expr
             }
 
@@ -2849,8 +2851,6 @@ pub fn generate(ir: &Ir) -> TokenStream {
                 }
 
                 #timer_decrement_call
-
-                #timer_pop_block_async
 
                 if let Some(ev) = self.queue.pop_front() {
                     let __ev_id = __event_to_id(&ev);
@@ -2887,6 +2887,8 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     }
                     return #timer_min_remaining_expr;
                 }
+
+                #timer_pop_block_async
 
                 #timer_min_remaining_expr
             }

@@ -132,8 +132,8 @@ Three things here that the Blinker didn't have:
   `RefCell` or `Mutex` in sight.
 - **The runtime races them all.** `m.run()` simultaneously polls the
   `during:`, listens on the event channel, and waits for the next
-  timer deadline; whichever fires first drives the next transition.
-  The MCU sleeps in between.
+  timer deadline. At each dispatch, pending events take precedence
+  over expired timers. The MCU sleeps in between.
 
 For nested-state hierarchies, `emit(...)`, `terminate`, and
 `on(every D)`, see the [microwave example](hsmc/examples/microwave.rs).
