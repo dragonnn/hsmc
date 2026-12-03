@@ -104,6 +104,7 @@ pub struct StateIr {
     pub name: Ident,
     pub parent: Option<u16>,
     pub depth: u8,
+    pub local_ty: Option<Type>,
     /// Target of this state's `default(...)` declaration, if any. Resolved
     /// in `resolve_transitions`. The target may be any state in the chart
     /// (not just a direct child) — `default(...)` is a transition that
@@ -226,6 +227,7 @@ fn alloc_state(ir: &mut Ir, name: Ident, parent: Option<u16>, depth: u8, span: S
         name,
         parent,
         depth,
+        local_ty: None,
         default_child: None,
         default_target_ident: None,
         entries: Vec::new(),
@@ -473,6 +475,8 @@ fn lower_body(
     _is_root: bool,
     state_names: &std::collections::HashSet<String>,
 ) -> syn::Result<()> {
+    ir.states[state_id as usize].local_ty = body.local_ty.clone();
+
     let mut entries: Vec<u16> = Vec::new();
     for i in &body.entries {
         entries.push(intern_action_unit(ir, state_id, i)?);

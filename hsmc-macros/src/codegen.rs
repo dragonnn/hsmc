@@ -76,6 +76,10 @@ fn compute_chart_hash(ir: &Ir) -> u64 {
         }
         feed(&[0xfd]); // separator: timers → durings
         feed(&(s.durings.len() as u16).to_le_bytes());
+        if let Some(local_ty) = &s.local_ty {
+            feed(&[0xfa]); // separator: durings → local context
+            feed(quote!(#local_ty).to_string().as_bytes());
+        }
     }
     feed(&[0xfc]); // separator: states → actions
     for a in &ir.actions {
@@ -800,14 +804,18 @@ pub fn generate(ir: &Ir) -> TokenStream {
             }
         })
         .collect();
-    // Empty state traits are emitted for completeness but need no impl.
-    let required_action_traits: Vec<_> = ir
+    let action_ctx_name = format_ident!("{}ActionContext", machine_name);
+    let state_locals: Vec<_> = ir
         .states
         .iter()
-        .filter(|state| ir.actions.iter().any(|action| action.state_id == state.id))
-        .map(|state| &action_trait_names[state.id as usize])
+        .map(|state| {
+            state.local_ty.as_ref().map(|ty| {
+                let name = format_ident!("{}{}ActionContext", machine_name, state.name);
+                let field = format_ident!("__local_{}", state.id);
+                (name, field, ty)
+            })
+        })
         .collect();
-    let action_ctx_name = format_ident!("{}ActionContext", machine_name);
     let ctx_alias_name = format_ident!("{}Ctx", machine_name);
     let sender_name = format_ident!("{}Sender", machine_name);
     let ctx_ty = &ir.context_ty;
@@ -1453,6 +1461,9 @@ pub fn generate(ir: &Ir) -> TokenStream {
         .iter()
         .map(|state| {
             let trait_name = &action_trait_names[state.id as usize];
+            let context_name = state_locals[state.id as usize]
+                .as_ref()
+                .map_or(&action_ctx_name, |(name, _, _)| name);
             let methods = ir.actions.iter().filter(|a| a.state_id == state.id).map(|a| {
                 let name = &a.name;
                 let params = a.params.iter().map(|field| {
@@ -1471,7 +1482,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             let state_name = if state.parent.is_none() { machine_name } else { &state.name };
             let doc = format!(
                 "Action methods for state `{}` of the `{}` statechart. Implement on `{}`. Methods are asynchronous when the `tokio` or `embassy` feature is enabled.",
-                state_name, machine_name, action_ctx_name
+                state_name, machine_name, context_name
             );
             quote! {
                 #[doc = #doc]
@@ -1488,90 +1499,79 @@ pub fn generate(ir: &Ir) -> TokenStream {
     // Payload dispatch binds each field by reference (scrutinee is `&Ev`)
     // then `.clone()`s it to produce an owned value matching the handler's
     // declared signature. For `Copy` types this optimizes away.
-    let run_action_arms_sync = ir
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let i = i as u16;
-            let actions_trait_name = &action_trait_names[a.state_id as usize];
-            let name = &a.name;
-            if a.params.is_empty() {
-                quote! { #i => <Ctx as #actions_trait_name>::#name(ctx), }
-            } else {
-                let field_idents: Vec<_> = a.params.iter().map(|f| f.name.clone()).collect();
-                let clone_args = field_idents.iter().map(|n| quote! { #n.clone() });
-                let variant_arms = a.bound_variants.iter().map(|bv| {
-                    let vname = &bv.name;
-                    let binds = &field_idents;
-                    let call = {
-                        let clones = clone_args.clone();
-                        quote! { <Ctx as #actions_trait_name>::#name(ctx, #(#clones),*); }
-                    };
-                    match bv.kind {
-                        PayloadKind::Tuple => quote! {
-                            #ev_ty::#vname(#(#binds),*) => { #call }
-                        },
-                        PayloadKind::Struct => quote! {
-                            #ev_ty::#vname { #(#binds),* } => { #call }
-                        },
-                    }
-                });
+    let action_async = async_enabled.then(|| quote! { async });
+    let action_await = async_enabled.then(|| quote! { .await });
+    let action_context = format_ident!("__action_context", span = Span::mixed_site());
+    let local_context = format_ident!("__local_context", span = Span::mixed_site());
+    let run_action_arms = ir.actions.iter().enumerate().map(|(i, a)| {
+        let i = i as u16;
+        let action_trait = &action_trait_names[a.state_id as usize];
+        let name = &a.name;
+        let (context_name, bind_local, context) = match &state_locals[a.state_id as usize] {
+            Some((name, field, _)) => (
+                name,
                 quote! {
-                    #i => {
-                        if let Some(__ev) = __event {
-                            match __ev {
-                                #(#variant_arms)*
-                                _ => {}
-                            }
-                        }
+                    let mut #local_context = #name {
+                        local: &mut self.#field,
+                        __shared: #action_context,
+                    };
+                },
+                quote! { &mut #local_context },
+            ),
+            None => (&action_ctx_name, quote! {}, quote! { &mut #action_context }),
+        };
+        let call = quote! { <#context_name<'_> as #action_trait>::#name };
+        let body = if a.params.is_empty() {
+            quote! { #call(#context)#action_await; }
+        } else {
+            let binds: Vec<_> = a.params.iter().map(|field| &field.name).collect();
+            let variant_arms = a.bound_variants.iter().map(|bv| {
+                let variant = &bv.name;
+                let pattern = match bv.kind {
+                    PayloadKind::Tuple => quote! { #ev_ty::#variant(#(#binds),*) },
+                    PayloadKind::Struct => quote! { #ev_ty::#variant { #(#binds),* } },
+                };
+                quote! {
+                    #pattern => { #call(#context, #(#binds.clone()),*)#action_await; }
+                }
+            });
+            quote! {
+                if let Some(__ev) = __event {
+                    match __ev {
+                        #(#variant_arms)*
+                        _ => {}
                     }
                 }
             }
-        })
-        .collect::<Vec<_>>();
-    let run_action_arms_async = ir
-        .actions
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let i = i as u16;
-            let actions_trait_name = &action_trait_names[a.state_id as usize];
-            let name = &a.name;
-            if a.params.is_empty() {
-                quote! { #i => <Ctx as #actions_trait_name>::#name(ctx).await, }
-            } else {
-                let field_idents: Vec<_> = a.params.iter().map(|f| f.name.clone()).collect();
-                let clone_args = field_idents.iter().map(|n| quote! { #n.clone() });
-                let variant_arms = a.bound_variants.iter().map(|bv| {
-                    let vname = &bv.name;
-                    let binds = &field_idents;
-                    let call = {
-                        let clones = clone_args.clone();
-                        quote! { <Ctx as #actions_trait_name>::#name(ctx, #(#clones),*).await; }
-                    };
-                    match bv.kind {
-                        PayloadKind::Tuple => quote! {
-                            #ev_ty::#vname(#(#binds),*) => { #call }
-                        },
-                        PayloadKind::Struct => quote! {
-                            #ev_ty::#vname { #(#binds),* } => { #call }
-                        },
-                    }
-                });
-                quote! {
-                    #i => {
-                        if let Some(__ev) = __event {
-                            match __ev {
-                                #(#variant_arms)*
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+        };
+        quote! { #i => { #bind_local #body }, }
+    });
+
+    let local_action_contexts = state_locals.iter().flatten().map(|(name, _, ty)| {
+        quote! {
+            /// Action context with access to this state's persistent local data.
+            pub struct #name<'a> {
+                pub local: &'a mut #ty,
+                __shared: #action_ctx_name<'a>,
             }
-        })
-        .collect::<Vec<_>>();
+
+            impl<'a> ::core::ops::Deref for #name<'a> {
+                type Target = #action_ctx_name<'a>;
+                fn deref(&self) -> &Self::Target { &self.__shared }
+            }
+
+            impl<'a> ::core::ops::DerefMut for #name<'a> {
+                fn deref_mut(&mut self) -> &mut Self::Target { &mut self.__shared }
+            }
+        }
+    });
+    let local_fields = state_locals.iter().flatten().map(|(_, field, ty)| {
+        quote! { #[allow(dead_code)] #field: #ty, }
+    });
+    let local_initializers = state_locals.iter().flatten().map(|(_, field, ty)| {
+        quote! { #field: <#ty as ::core::default::Default>::default(), }
+    });
+
     let duration_expr_arms = ir
         .duration_triggers
         .iter()
@@ -2447,10 +2447,13 @@ pub fn generate(ir: &Ir) -> TokenStream {
             }
         }
 
+        #(#local_action_contexts)*
+
         #[doc = #machine_doc]
         #[allow(non_snake_case, non_camel_case_types)]
         pub struct #machine_name<const __QN: usize = 8> {
             ctx: #ctx_ty,
+            #(#local_fields)*
             current: Option<u16>,
             queue: ::hsmc::__private::heapless::Deque<#ev_ty, __QN>,
             timers: ::hsmc::__private::TimerTable<#max_timers>,
@@ -2691,6 +2694,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                 #[allow(unused_mut)]
                 let mut __self = Self {
                     ctx,
+                    #(#local_initializers)*
                     current: None,
                     queue: ::hsmc::__private::heapless::Deque::new(),
                     timers: ::hsmc::__private::TimerTable::new(),
@@ -3017,72 +3021,25 @@ pub fn generate(ir: &Ir) -> TokenStream {
                 }
             }
 
-            #sync_cfg
-            fn run_action(&mut self, aid: u16, event: Option<&#ev_ty>) {
-                // Trace + journal emission for action calls now happens at
-                // the call sites (`#observe_action_entry`,
-                // `#observe_action_exit`, `#observe_action_handler`) so the
-                // ActionKind tag and call-site state id can be recorded
-                // accurately. `run_action` itself is just dispatch.
-                let ctx = &mut self.ctx;
+            #[allow(unused_mut, unused_variables)]
+            #action_async fn run_action(&mut self, aid: u16, __event: Option<&#ev_ty>) {
+                // Action observations are emitted by the caller so they
+                // include the action kind and owning state.
                 let mut __proxy = ::hsmc::__private::EmitProxy {
                     queue: &mut self.queue,
                     overflow: &mut self.__overflow,
                 };
-                let queue: &mut (dyn ::hsmc::__private::QueuePush<#ev_ty> + ::core::marker::Send) = &mut __proxy;
-                let terminated = &self.terminated;
-                let journal = &mut self.__journal;
-                let mut actx = #action_ctx_name {
-                    ctx,
-                    __queue: queue,
-                    __terminated: terminated,
-                    __event: event,
-                    __journal: journal,
+                let mut #action_context = #action_ctx_name {
+                    ctx: &mut self.ctx,
+                    __queue: &mut __proxy,
+                    __terminated: &self.terminated,
+                    __event,
+                    __journal: &mut self.__journal,
                 };
-                fn __dispatch<Ctx: ::core::marker::Sized #(+ #required_action_traits)*>(
-                    ctx: &mut Ctx,
-                    aid: u16,
-                    __event: Option<&#ev_ty>,
-                ) {
-                    let _ = __event;
-                    match aid {
-                        #(#run_action_arms_sync)*
-                        _ => {}
-                    }
+                match aid {
+                    #(#run_action_arms)*
+                    _ => {}
                 }
-                __dispatch(&mut actx, aid, event);
-            }
-
-            #async_cfg
-            async fn run_action(&mut self, aid: u16, event: Option<&#ev_ty>) {
-                // See sync run_action above — observation happens at call sites.
-                let ctx = &mut self.ctx;
-                let mut __proxy = ::hsmc::__private::EmitProxy {
-                    queue: &mut self.queue,
-                    overflow: &mut self.__overflow,
-                };
-                let queue: &mut (dyn ::hsmc::__private::QueuePush<#ev_ty> + ::core::marker::Send) = &mut __proxy;
-                let terminated = &self.terminated;
-                let journal = &mut self.__journal;
-                let mut actx = #action_ctx_name {
-                    ctx,
-                    __queue: queue,
-                    __terminated: terminated,
-                    __event: event,
-                    __journal: journal,
-                };
-                async fn __dispatch<Ctx: ::core::marker::Sized #(+ #required_action_traits)*>(
-                    ctx: &mut Ctx,
-                    aid: u16,
-                    __event: Option<&#ev_ty>,
-                ) {
-                    let _ = __event;
-                    match aid {
-                        #(#run_action_arms_async)*
-                        _ => {}
-                    }
-                }
-                __dispatch(&mut actx, aid, event).await;
             }
 
             // §2.6 transition shapes (up / self / lateral) are folded

@@ -441,11 +441,20 @@ For `statechart! Foo { ... }` the macro emits:
 | `FooSender`                | Cloneable handle for cross-task / ISR event injection.                |
 | `Foo::<8>::STATE_CHART`    | `&'static str` ASCII tree of the hierarchy (useful for `defmt`/docs). |
 
-Implement each state's trait on `FooActionContext<'_>`. For example, state
+By default, implement each state's trait on `FooActionContext<'_>`. For example, state
 `Idle` uses `FooIdleActions`, including when it is nested in another state.
 The same action name in different states can have different bodies and
 signatures. Parent handlers use the parent's trait even while a child is
 active. States without actions do not require an empty implementation.
+
+A named state can declare `local: LocalType;` to keep data for its own
+actions. Implement its action trait on `Foo<State>ActionContext<'_>` and
+access the data through `self.local`. The action context also exposes the
+shared context, `emit()`, and `triggering_event()`.
+
+The machine calls `LocalType::default()` once at construction. The value
+keeps its contents across exits and re-entries. Each machine instance has
+its own value, and each declaring state has its own field.
 
 ### Machine methods
 
@@ -632,7 +641,6 @@ omitted on purpose; for each, what to do instead:
 | History states                  | Store last child explicitly in your context; transition to it on re-entry                             |
 | Deferred events                 | Handle where they arrive (drop/log if not relevant), or have producer check state                     |
 | Internal transitions            | `action(Trig) => fn;` (no transition) — exactly that                                                  |
-| State-local context             | All state in the root context; durings borrow disjoint fields                                         |
 | Event priorities beyond FIFO    | Higher-priority events on a separate channel into a separate, faster machine                          |
 | Runtime statechart modification | Design every variation up front as states                                                             |
 | Multi-threaded tokio            | `flavor = "current_thread"` is the supported path — one task per chart                                |

@@ -2371,6 +2371,12 @@ mod nested_event_variants {
         SelectSet(PidSet),
     }
 
+    #[derive(Default)]
+    pub struct DebugContext {
+        pid: u8,
+        visits: usize,
+    }
+
     statechart! {
         Obd2 {
             context: TestCtx;
@@ -2392,7 +2398,11 @@ mod nested_event_variants {
                     on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;
                 }
                 state IgnitionOn { entry: entered; }
-                state Debug { entry: entered; }
+                state Debug {
+                    local: DebugContext;
+                    entry: entered;
+                    on(every Duration::from_secs(1)) => read;
+                }
             }
         }
     }
@@ -2407,12 +2417,19 @@ mod nested_event_variants {
         fn entered(&mut self) {}
     }
 
-    impl Obd2DebugActions for Obd2ActionContext<'_> {
+    impl Obd2DebugActions for Obd2DebugActionContext<'_> {
         fn entered(&mut self) {
             let Some(Ev::SelectSet(PidSet::Debug(pid))) = self.triggering_event() else {
                 panic!("expected the debug selection event");
             };
-            self.log.push(format!("Debug({pid})"));
+            self.local.pid = *pid;
+            self.local.visits += 1;
+        }
+
+        fn read(&mut self) {
+            assert!(self.triggering_event().is_none());
+            let DebugContext { pid, visits } = *self.local;
+            self.log.push(format!("Debug({pid}) visit {visits}"));
         }
     }
 
@@ -2438,16 +2455,28 @@ mod nested_event_variants {
     }
 
     #[test]
-    fn nested_tuple_events_reach_entry_on_transition_and_reentry() {
+    fn state_local_data_survives_exit_and_reentry() {
         let mut machine = Obd2::new(TestCtx::default());
         machine.step(Duration::ZERO);
-
-        for pid in [17, 93] {
-            machine.send(Ev::SelectSet(PidSet::Debug(pid))).unwrap();
+        for (set, expected_state) in [
+            (PidSet::Debug(17), Obd2State::Debug),
+            (PidSet::Debug(93), Obd2State::Debug),
+            (PidSet::IgnitionOff, Obd2State::Sleep),
+            (PidSet::Debug(42), Obd2State::Debug),
+        ] {
+            machine.send(Ev::SelectSet(set)).unwrap();
             machine.step(Duration::ZERO);
-            assert_eq!(machine.current_state(), Obd2State::Debug);
+            assert_eq!(machine.current_state(), expected_state);
+            machine.step(Duration::from_secs(1));
         }
 
-        assert_eq!(machine.context().logs(), ["Debug(17)", "Debug(93)"]);
+        assert_eq!(
+            machine.context().logs(),
+            [
+                "Debug(17) visit 1",
+                "Debug(93) visit 2",
+                "Debug(42) visit 3"
+            ],
+        );
     }
 }

@@ -12,6 +12,7 @@ pub struct StatechartInput {
 pub struct StateBody {
     /// Only present at root.
     pub context_ty: Option<Type>,
+    pub local_ty: Option<Type>,
     pub event_ty: Option<Type>,
     pub terminate: Option<(Ident, Span)>,
     pub default_child: Option<(Ident, Span)>,
@@ -41,6 +42,7 @@ impl StateBody {
     fn new() -> Self {
         Self {
             context_ty: None,
+            local_ty: None,
             event_ty: None,
             terminate: None,
             default_child: None,
@@ -197,6 +199,21 @@ fn parse_body(input: ParseStream, is_root: bool) -> syn::Result<StateBody> {
                         ));
                     }
                     body.context_ty = Some(ty);
+                }
+                "local" => {
+                    let keyword: Ident = input.parse()?;
+                    if is_root {
+                        return Err(syn::Error::new(
+                            keyword.span(),
+                            "`local:` is only valid inside a state",
+                        ));
+                    }
+                    if body.local_ty.is_some() {
+                        return Err(syn::Error::new(keyword.span(), "duplicate `local:`"));
+                    }
+                    input.parse::<Token![:]>()?;
+                    body.local_ty = Some(input.parse()?);
+                    input.parse::<Token![;]>()?;
                 }
                 "events" => {
                     let _: Ident = input.parse()?;
