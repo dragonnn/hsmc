@@ -2362,6 +2362,7 @@ mod nested_event_variants {
         IgnitionOn,
         IgnitionOff,
         Charging,
+        Debug(u8),
         None,
     }
 
@@ -2379,8 +2380,10 @@ mod nested_event_variants {
             state Parked {
                 default(Sleep);
                 on(SelectSet(PidSet::IgnitionOff)) => Sleep;
+                on(SelectSet(PidSet::Debug(_))) => Debug;
 
                 state Sleep {
+                    on(SelectSet(PidSet::Debug(_))) => Debug;
                     on(SelectSet(set: PidSet)) => record_unhandled;
                     on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;
                     on(SelectSet(PidSet::Charging,)) => Charging;
@@ -2389,6 +2392,7 @@ mod nested_event_variants {
                     on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;
                 }
                 state IgnitionOn { entry: entered; }
+                state Debug { entry: entered; }
             }
         }
     }
@@ -2401,6 +2405,15 @@ mod nested_event_variants {
 
     impl Obd2IgnitionOnActions for Obd2ActionContext<'_> {
         fn entered(&mut self) {}
+    }
+
+    impl Obd2DebugActions for Obd2ActionContext<'_> {
+        fn entered(&mut self) {
+            let Some(Ev::SelectSet(PidSet::Debug(pid))) = self.triggering_event() else {
+                panic!("expected the debug selection event");
+            };
+            self.log.push(format!("Debug({pid})"));
+        }
     }
 
     #[test]
@@ -2422,5 +2435,19 @@ mod nested_event_variants {
             assert_eq!(machine.current_state(), expected_state);
         }
         assert_eq!(machine.context().logs(), ["IgnitionOff"]);
+    }
+
+    #[test]
+    fn nested_tuple_events_reach_entry_on_transition_and_reentry() {
+        let mut machine = Obd2::new(TestCtx::default());
+        machine.step(Duration::ZERO);
+
+        for pid in [17, 93] {
+            machine.send(Ev::SelectSet(PidSet::Debug(pid))).unwrap();
+            machine.step(Duration::ZERO);
+            assert_eq!(machine.current_state(), Obd2State::Debug);
+        }
+
+        assert_eq!(machine.context().logs(), ["Debug(17)", "Debug(93)"]);
     }
 }

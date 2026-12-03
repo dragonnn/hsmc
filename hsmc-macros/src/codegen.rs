@@ -1602,7 +1602,8 @@ pub fn generate(ir: &Ir) -> TokenStream {
             let name = &v.name;
             if let Some(nested) = &v.nested_variant {
                 let path = &nested.path;
-                let pat = quote_spanned! {path.span()=> #ev_ty::#name(#path) };
+                let fields = nested.ignore_field.then(|| quote! { (_) });
+                let pat = quote_spanned! {path.span()=> #ev_ty::#name(#path #fields) };
                 return quote! { #[deny(unreachable_patterns)] #pat => #i, };
             }
             let pat = match v.kind {
@@ -2385,6 +2386,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             ctx: &'a mut #ctx_ty,
             __queue: &'a mut (dyn ::hsmc::__private::QueuePush<#ev_ty> + ::core::marker::Send),
             __terminated: &'a bool,
+            __event: Option<&'a #ev_ty>,
             __journal: &'a mut ::hsmc::__private::JournalSink,
         }
 
@@ -2401,6 +2403,14 @@ pub fn generate(ir: &Ir) -> TokenStream {
         }
 
         impl<'a> #action_ctx_name<'a> {
+            /// The event being handled by an event action, or the event that
+            /// caused entry into this state, including through default descent.
+            /// Returns `None` during startup, timer-driven actions and entries,
+            /// and exit actions.
+            pub fn triggering_event(&self) -> Option<&'a #ev_ty> {
+                self.__event
+            }
+
             /// Push an event into the internal queue. It will be processed
             /// after the current event's handling completes (§2.12). Returns
             /// [`HsmcError::QueueFull`] if the queue is full, or
@@ -2965,7 +2975,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                         _ => {}
                     }
                     let __t_complete_from = self.current;
-                    self.transition(source_state, target);
+                    self.transition(source_state, target, event);
                     #observe_transition_complete
                 }
             }
@@ -3002,7 +3012,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                         _ => {}
                     }
                     let __t_complete_from = self.current;
-                    self.transition(source_state, target).await;
+                    self.transition(source_state, target, event).await;
                     #observe_transition_complete
                 }
             }
@@ -3026,6 +3036,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     ctx,
                     __queue: queue,
                     __terminated: terminated,
+                    __event: event,
                     __journal: journal,
                 };
                 fn __dispatch<Ctx: ::core::marker::Sized #(+ #required_action_traits)*>(
@@ -3057,6 +3068,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     ctx,
                     __queue: queue,
                     __terminated: terminated,
+                    __event: event,
                     __journal: journal,
                 };
                 async fn __dispatch<Ctx: ::core::marker::Sized #(+ #required_action_traits)*>(
@@ -3089,7 +3101,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             // enter_path was non-empty). False on an up-transition, where
             // the target was already on the active path.
             #sync_cfg
-            fn apply_path(&mut self, from: u16, target: u16) -> bool {
+            fn apply_path(&mut self, from: u16, target: u16, event: Option<&#ev_ty>) -> bool {
                 let idx = (from as usize) * #n_states + (target as usize);
                 // SAFETY: from and target are state ids produced by codegen
                 // (current state, __DISPATCH/__DEFAULT_CHILD targets, root=0).
@@ -3110,7 +3122,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     self.exit_state(sid);
                 }
                 for &sid in enter_path {
-                    self.enter_state_no_descent(sid);
+                    self.enter_state_no_descent(sid, event);
                     if self.terminated { return !enter_path.is_empty(); }
                 }
                 if enter_path.is_empty() {
@@ -3122,7 +3134,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             }
 
             #async_cfg
-            async fn apply_path(&mut self, from: u16, target: u16) -> bool {
+            async fn apply_path(&mut self, from: u16, target: u16, event: Option<&#ev_ty>) -> bool {
                 let idx = (from as usize) * #n_states + (target as usize);
                 // SAFETY: see sync branch — same invariant.
                 let (s, m, e) = unsafe { *__PATH_RANGE.get_unchecked(idx) };
@@ -3136,7 +3148,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     self.exit_state(sid).await;
                 }
                 for &sid in enter_path {
-                    self.enter_state_no_descent(sid).await;
+                    self.enter_state_no_descent(sid, event).await;
                     if self.terminated { return !enter_path.is_empty(); }
                 }
                 if enter_path.is_empty() {
@@ -3148,47 +3160,47 @@ pub fn generate(ir: &Ir) -> TokenStream {
             }
 
             #sync_cfg
-            fn transition(&mut self, _source_matched_state: u16, target: u16) {
+            fn transition(&mut self, _source_matched_state: u16, target: u16, event: Option<&#ev_ty>) {
                 let from = self.current.unwrap_or(target);
-                let entered = self.apply_path(from, target);
+                let entered = self.apply_path(from, target, event);
                 if self.terminated { return; }
                 if entered {
-                    self.follow_defaults();
+                    self.follow_defaults(event);
                 }
             }
 
             #async_cfg
-            async fn transition(&mut self, _source_matched_state: u16, target: u16) {
+            async fn transition(&mut self, _source_matched_state: u16, target: u16, event: Option<&#ev_ty>) {
                 let from = self.current.unwrap_or(target);
-                let entered = self.apply_path(from, target).await;
+                let entered = self.apply_path(from, target, event).await;
                 if self.terminated { return; }
                 if entered {
-                    self.follow_defaults().await;
+                    self.follow_defaults(event).await;
                 }
             }
 
             #sync_cfg
             fn enter_path(&mut self, root: u16) {
-                self.enter_state_no_descent(root);
+                self.enter_state_no_descent(root, None);
                 if self.terminated { return; }
-                self.follow_defaults();
+                self.follow_defaults(None);
             }
 
             #async_cfg
             async fn enter_path(&mut self, root: u16) {
-                self.enter_state_no_descent(root).await;
+                self.enter_state_no_descent(root, None).await;
                 if self.terminated { return; }
-                self.follow_defaults().await;
+                self.follow_defaults(None).await;
             }
 
             #sync_cfg
             #[allow(unused_variables)]
-            fn enter_state_no_descent(&mut self, sid: u16) {
+            fn enter_state_no_descent(&mut self, sid: u16, event: Option<&#ev_ty>) {
                 #observe_enter_began
                 let entries = Self::entries_of(sid);
                 for &aid in entries {
                     #observe_action_entry
-                    self.run_action(aid, None);
+                    self.run_action(aid, event);
                     if self.terminated { return; }
                 }
                 for &tid in __owned_timers(sid) {
@@ -3203,12 +3215,12 @@ pub fn generate(ir: &Ir) -> TokenStream {
 
             #async_cfg
             #[allow(unused_variables)]
-            async fn enter_state_no_descent(&mut self, sid: u16) {
+            async fn enter_state_no_descent(&mut self, sid: u16, event: Option<&#ev_ty>) {
                 #observe_enter_began
                 let entries = Self::entries_of(sid);
                 for &aid in entries {
                     #observe_action_entry
-                    self.run_action(aid, None).await;
+                    self.run_action(aid, event).await;
                     if self.terminated { return; }
                 }
                 for &tid in __owned_timers(sid) {
@@ -3229,7 +3241,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             // compile-time default-graph cycle check guarantees the loop
             // terminates.
             #sync_cfg
-            fn follow_defaults(&mut self) {
+            fn follow_defaults(&mut self, event: Option<&#ev_ty>) {
                 while let Some(cur) = self.current {
                     // SAFETY: cur is a state id < #n_states (codegen
                     // invariant — see __DISPATCH lookup safety note).
@@ -3240,7 +3252,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     };
                     #observe_transition_fired_internal
                     let __t_complete_from = self.current;
-                    let entered = self.apply_path(cur, target);
+                    let entered = self.apply_path(cur, target, event);
                     #observe_transition_complete
                     if self.terminated { return; }
                     // If the default fired an up-transition (no new state
@@ -3252,7 +3264,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             }
 
             #async_cfg
-            async fn follow_defaults(&mut self) {
+            async fn follow_defaults(&mut self, event: Option<&#ev_ty>) {
                 while let Some(cur) = self.current {
                     // SAFETY: see sync branch — same invariant.
                     ::core::debug_assert!((cur as usize) < __DEFAULT_CHILD.len());
@@ -3262,7 +3274,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
                     };
                     #observe_transition_fired_internal
                     let __t_complete_from = self.current;
-                    let entered = self.apply_path(cur, target).await;
+                    let entered = self.apply_path(cur, target, event).await;
                     #observe_transition_complete
                     if self.terminated { return; }
                     if !entered { return; }

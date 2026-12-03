@@ -118,7 +118,7 @@ pub enum Trigger {
 pub enum EventMatch {
     Variant,
     Bind(EventPayload),
-    NestedVariant(Path),
+    NestedVariant { path: Path, ignore_field: bool },
 }
 
 /// Typed payload bindings attached to an event-variant trigger.
@@ -416,13 +416,23 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
         parenthesized!(inner in input);
         let event_match = if inner.peek(Token![::]) || inner.peek2(Token![::]) {
             let path = inner.call(Path::parse_mod_style)?;
+            let ignore_field = inner.peek(token::Paren);
+            if ignore_field {
+                let fields;
+                parenthesized!(fields in inner);
+                fields.parse::<Token![_]>()?;
+                fields.parse::<Option<Token![,]>>()?;
+                if !fields.is_empty() {
+                    return Err(fields.error("expected a single wildcard field"));
+                }
+            }
             if inner.peek(Token![,]) {
                 inner.parse::<Token![,]>()?;
             }
             if !inner.is_empty() {
                 return Err(inner.error("expected a single nested enum variant path"));
             }
-            EventMatch::NestedVariant(path)
+            EventMatch::NestedVariant { path, ignore_field }
         } else {
             EventMatch::Bind(EventPayload {
                 kind: PayloadKind::Tuple,

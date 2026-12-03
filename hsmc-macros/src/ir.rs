@@ -70,6 +70,7 @@ pub struct EventVariantIr {
 
 pub struct NestedVariantIr {
     pub path: Path,
+    pub ignore_field: bool,
     pub fallback_id: u16,
 }
 
@@ -77,10 +78,12 @@ impl EventVariantIr {
     pub fn display(&self) -> String {
         if let Some(nested) = &self.nested_variant {
             let path = &nested.path;
+            let fields = if nested.ignore_field { "(_)" } else { "" };
             format!(
-                "{}({})",
+                "{}({}{})",
                 self.name,
-                quote::quote!(#path).to_string().replace(' ', "")
+                quote::quote!(#path).to_string().replace(' ', ""),
+                fields
             )
         } else {
             self.name.to_string()
@@ -408,13 +411,19 @@ fn intern_event(ir: &mut Ir, i: &Ident, fields: Option<(PayloadKind, usize)>) ->
     Ok((ir.event_variants.len() - 1) as u16)
 }
 
-fn intern_nested_variant(ir: &mut Ir, variant: &Ident, path: &Path) -> syn::Result<u16> {
+fn intern_nested_variant(
+    ir: &mut Ir,
+    variant: &Ident,
+    path: &Path,
+    ignore_field: bool,
+) -> syn::Result<u16> {
     let fallback_id = intern_event(ir, variant, Some((PayloadKind::Tuple, 1)))?;
     if let Some(id) = ir.event_variants.iter().position(|event| {
-        event
-            .nested_variant
-            .as_ref()
-            .is_some_and(|nested| nested.fallback_id == fallback_id && nested.path == *path)
+        event.nested_variant.as_ref().is_some_and(|nested| {
+            nested.fallback_id == fallback_id
+                && nested.path == *path
+                && nested.ignore_field == ignore_field
+        })
     }) {
         return Ok(id as u16);
     }
@@ -426,6 +435,7 @@ fn intern_nested_variant(ir: &mut Ir, variant: &Ident, path: &Path) -> syn::Resu
         field_count: Some(1),
         nested_variant: Some(NestedVariantIr {
             path: path.clone(),
+            ignore_field,
             fallback_id,
         }),
     });
@@ -487,9 +497,10 @@ fn lower_body(
                         intern_event(ir, variant, Some((payload.kind, payload.fields.len())))?,
                         Some(payload.clone()),
                     ),
-                    EventMatch::NestedVariant(path) => {
-                        (intern_nested_variant(ir, variant, path)?, None)
-                    }
+                    EventMatch::NestedVariant { path, ignore_field } => (
+                        intern_nested_variant(ir, variant, path, *ignore_field)?,
+                        None,
+                    ),
                 };
                 TriggerIr::Event(id, variant.clone(), payload)
             }
