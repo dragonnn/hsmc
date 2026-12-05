@@ -23,11 +23,8 @@ pub struct StateBody {
     pub exits: Vec<Ident>,
     pub handlers: Vec<Handler>,
     pub children: Vec<StateDecl>,
-    /// `during: fn_name(field_a, field_b);` declarations on this state. Each
-    /// `During` names a free async function and the root-context fields it
-    /// needs `&mut` access to. Field non-overlap is enforced by Rust's native
-    /// split borrow on the generated `select` call site; the macro emits a
-    /// clearer error when it can detect overlap at expansion time.
+    /// `during:` declarations on this state. Rust checks the borrows of
+    /// state-local data and root-context fields at the generated call site.
     pub durings: Vec<During>,
     /// `trace;` — root-only flag. When set, codegen injects calls to
     /// `::hsmc::__chart_trace!(...)` at every state entry, state exit,
@@ -59,14 +56,16 @@ impl StateBody {
     }
 }
 
-/// `during: <fn_ident> ( <field_ident>, ... ) ;` — an async activity scoped to
-/// a state. Runs concurrently with other durings on the active state path,
+/// An async activity scoped to a state, declared with `during:`. Runs
+/// concurrently with other durings on the active state path,
 /// the external event channel, and the next timer deadline. Dropped whenever
 /// any other branch of the run-loop's `select` wins or the state transitions.
 #[derive(Clone)]
 pub struct During {
-    /// Name of the free async function the macro will call.
+    /// Name of the async function or state-local method.
     pub fn_name: Ident,
+    /// Call the method on the declaring state's `local:` data.
+    pub local_receiver: bool,
     /// Fields of the root context struct the function borrows `&mut`.
     /// An empty list means the function takes no arguments.
     pub fields: Vec<Ident>,
@@ -305,14 +304,23 @@ fn parse_body(input: ParseStream, is_root: bool) -> syn::Result<StateBody> {
                     }
                 }
                 "during" => {
-                    // `during: fn_name ( field_a, field_b, ... ) ;` or
-                    // `during: fn_name ;` (zero-arg). Fields name struct
-                    // members of the root context; the macro emits
-                    // `fn_name(&mut ctx.field_a, &mut ctx.field_b)` at the
-                    // call site and Rust's split borrow verifies no overlap.
+                    // `during: fn_name(fields...);` or `during: local.method(fields...);`
                     let kw: Ident = input.parse()?;
                     input.parse::<Token![:]>()?;
-                    let fn_name: Ident = input.parse()?;
+                    let name: Ident = input.parse()?;
+                    let local_receiver = input.peek(Token![.]);
+                    let fn_name = if local_receiver {
+                        if name != "local" {
+                            return Err(syn::Error::new(
+                                name.span(),
+                                "expected `local` before the `during:` method",
+                            ));
+                        }
+                        input.parse::<Token![.]>()?;
+                        input.parse()?
+                    } else {
+                        name
+                    };
                     let fields = if input.peek(token::Paren) {
                         let inner;
                         parenthesized!(inner in input);
@@ -335,6 +343,7 @@ fn parse_body(input: ParseStream, is_root: bool) -> syn::Result<StateBody> {
                     input.parse::<Token![;]>()?;
                     body.durings.push(During {
                         fn_name,
+                        local_receiver,
                         fields,
                         kw_span: kw.span(),
                     });

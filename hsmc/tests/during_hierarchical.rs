@@ -83,3 +83,59 @@ async fn both_parent_and_child_durings_active() {
     );
     assert_eq!(ctx.child_field, ctx.saw_child);
 }
+
+mod state_local {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct ParentLocal {
+        ticks: u32,
+    }
+
+    impl ParentLocal {
+        async fn tick(&mut self, parent_field: &mut u32) -> Ev {
+            self.ticks += 1;
+            *parent_field += 1;
+            Ev::Parent
+        }
+    }
+
+    statechart! {
+        LocalHierarchy {
+            context: Ctx;
+            events: Ev;
+            default(Outer);
+            terminate(Halt);
+
+            state Outer {
+                local: ParentLocal;
+                during: local.tick(parent_field);
+                default(Inner);
+                on(Parent) => finish;
+
+                state Inner {
+                    during: child_tick(child_field);
+                }
+            }
+        }
+    }
+
+    impl LocalHierarchyOuterActions for LocalHierarchyOuterActionContext<'_> {
+        async fn finish(&mut self) {
+            self.saw_parent = self.local.ticks;
+            self.emit(Ev::Halt).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn parent_during_uses_its_local_context_while_child_is_active() {
+        let mut machine = LocalHierarchy::new(Ctx::default());
+        tokio::time::timeout(Duration::from_secs(2), machine.run())
+            .await
+            .expect("run hung")
+            .unwrap();
+        let context = machine.into_context();
+        assert_eq!(context.saw_parent, 1);
+        assert_eq!(context.parent_field, 1);
+    }
+}

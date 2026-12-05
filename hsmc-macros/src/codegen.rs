@@ -381,6 +381,11 @@ fn compute_event_dispatch(ir: &Ir) -> Vec<(u16, Vec<u16>, Option<u16>)> {
     out
 }
 
+struct ActiveDuring<'a> {
+    state_id: u16,
+    during: &'a During,
+}
+
 /// For each state that can be the innermost active state, return its state id
 /// and the flattened list of `during:` activities active there (declared on it
 /// or on any ancestor) in leaf-first order. Durings declared on the same state
@@ -392,7 +397,7 @@ fn compute_event_dispatch(ir: &Ir) -> Vec<(u16, Vec<u16>, Option<u16>)> {
 ///
 /// Innermost-able states with no active durings are omitted — the run loop
 /// uses its default (channel+timer) path for those.
-fn active_durings_per_innermost_state(ir: &Ir) -> Vec<(u16, Vec<During>)> {
+fn active_durings_per_innermost_state(ir: &Ir) -> Vec<(u16, Vec<ActiveDuring<'_>>)> {
     let mut out = Vec::new();
     for s in &ir.states {
         if !s.children.is_empty() && s.default_child.is_some() {
@@ -401,11 +406,14 @@ fn active_durings_per_innermost_state(ir: &Ir) -> Vec<(u16, Vec<During>)> {
         if s.parent.is_none() {
             continue; // synthetic __Root
         }
-        let mut chain: Vec<During> = Vec::new();
+        let mut chain = Vec::new();
         let mut cur = Some(s.id);
         while let Some(id) = cur {
-            for d in &ir.states[id as usize].durings {
-                chain.push(d.clone());
+            for during in &ir.states[id as usize].durings {
+                chain.push(ActiveDuring {
+                    state_id: id,
+                    during,
+                });
             }
             cur = ir.states[id as usize].parent;
         }
@@ -416,18 +424,27 @@ fn active_durings_per_innermost_state(ir: &Ir) -> Vec<(u16, Vec<During>)> {
     out
 }
 
-/// Emit `let dN = fn(&mut self.ctx.fN_0, &mut self.ctx.fN_1, ...);` for each
-/// during in `chain`. Returns the list of binding identifiers in order so the
-/// call site can reference them in the `select!`/`select_N` arguments.
-fn emit_during_bindings(chain: &[During]) -> (Vec<Ident>, TokenStream) {
+fn local_context_field(state_id: u16) -> Ident {
+    format_ident!("__local_{}", state_id)
+}
+
+/// Bind each activity's future for the generated `select!`/`select_N` call.
+fn emit_during_bindings(chain: &[ActiveDuring<'_>]) -> (Vec<Ident>, TokenStream) {
     let mut idents = Vec::with_capacity(chain.len());
     let mut stmts: Vec<TokenStream> = Vec::with_capacity(chain.len());
-    for (i, d) in chain.iter().enumerate() {
+    for (i, active) in chain.iter().enumerate() {
         let bind = format_ident!("__hsmc_d{}", i);
+        let d = active.during;
         let fn_name = &d.fn_name;
         let field_refs = d.fields.iter().map(|f| quote! { &mut self.ctx.#f });
+        let callee = if d.local_receiver {
+            let local = local_context_field(active.state_id);
+            quote! { self.#local.#fn_name }
+        } else {
+            quote! { #fn_name }
+        };
         stmts.push(quote! {
-            let #bind = #fn_name(#(#field_refs),*);
+            let #bind = #callee(#(#field_refs),*);
         });
         idents.push(bind);
     }
@@ -551,6 +568,9 @@ fn render_state(
     for d in &s.durings {
         out.push_str(&child_prefix);
         out.push_str("• during: ");
+        if d.local_receiver {
+            out.push_str("local.");
+        }
         out.push_str(&d.fn_name.to_string());
         out.push('(');
         for (i, f) in d.fields.iter().enumerate() {
@@ -811,7 +831,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
         .map(|state| {
             state.local_ty.as_ref().map(|ty| {
                 let name = format_ident!("{}{}ActionContext", machine_name, state.name);
-                let field = format_ident!("__local_{}", state.id);
+                let field = local_context_field(state.id);
                 (name, field, ty)
             })
         })

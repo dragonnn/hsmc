@@ -63,6 +63,12 @@ pub fn validate(ir: &Ir) -> syn::Result<()> {
         // — the borrow checker reports them accurately on the `&mut ctx.field`
         // call site in codegen.
         for d in &s.durings {
+            if d.local_receiver && s.local_ty.is_none() {
+                return Err(syn::Error::new(
+                    d.fn_name.span(),
+                    "a `during: local.method(...)` activity requires `local: Type;` in the same state",
+                ));
+            }
             let mut seen_in_one = std::collections::HashSet::new();
             for f in &d.fields {
                 if !seen_in_one.insert(f.to_string()) {

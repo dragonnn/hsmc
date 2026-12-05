@@ -346,9 +346,9 @@ overwhelming majority of charts.
 
 ## `during:` — async activities scoped to a state
 
-A `during:` runs while its state is on the active path. It's a plain async
-function that takes `&mut` references to specific fields of the root context
-and returns one event:
+A `during:` runs while its state is on the active path. An async function
+can take `&mut` references to specific fields of the root context and
+return one event:
 
 ```rust
 state Receiving {
@@ -369,6 +369,12 @@ The macro emits `next_packet(&mut ctx.lora, &mut ctx.rx_buf)` and Rust's
 native split-borrow verifies the fields don't overlap with any other
 concurrent during on the active path. Overlapping fields produce a
 compile-time error.
+
+A state with `local: LocalType;` can call a method on that context with
+`during: local.wait_for_deadline();`. Declare the async method on `LocalType`
+with an `&self` or `&mut self` receiver. Any arguments in the chart still
+name root-context fields passed as mutable references. The method borrows
+the declaring state's local data even while a child state is active.
 
 ### Multiple concurrent durings
 
