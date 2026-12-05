@@ -1628,6 +1628,7 @@ pub fn generate(ir: &Ir) -> TokenStream {
             }
             let pat = match v.kind {
                 VariantKind::Unit => quote! { #ev_ty::#name },
+                VariantKind::Tuple if v.field_count == Some(1) => quote_spanned! {name.span()=> #ev_ty::#name(_) },
                 VariantKind::Tuple => quote! { #ev_ty::#name(..) },
                 VariantKind::Struct => quote! { #ev_ty::#name { .. } },
             };

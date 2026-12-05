@@ -150,6 +150,9 @@ For nested-state hierarchies, `emit(...)`, `terminate`, and
   its fields right in the chart: `on(PacketRx { rssi: i16 }) =>
   record_packet;`. The compiler type-checks the binding against your
   event enum.
+- **Tuple wildcard.** `on(SelectSet(_)) => Updating;` matches a single-field
+  tuple variant and leaves the original payload available to the entry action
+  through `triggering_event()`.
 - **Nested enum variants.** For an event variant with one enum field,
   `on(SelectSet(PidSet::IgnitionOn)) => IgnitionOn;` matches that value.
   Within each state, the nested match takes precedence over a handler

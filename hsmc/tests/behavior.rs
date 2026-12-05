@@ -2369,6 +2369,7 @@ mod nested_event_variants {
     #[derive(Debug, Clone)]
     pub enum Ev {
         SelectSet(PidSet),
+        Value(u8),
     }
 
     #[derive(Default)]
@@ -2477,6 +2478,61 @@ mod nested_event_variants {
                 "Debug(93) visit 2",
                 "Debug(42) visit 3"
             ],
+        );
+    }
+
+    statechart! {
+        TupleWildcard {
+            context: TestCtx;
+            events: Ev;
+            default(Idle);
+
+            on(Value(_)) => Update;
+            on(SelectSet(_,)) => Update;
+            on(SelectSet(PidSet::Charging)) => charging;
+
+            state Idle { entry: idle; }
+            state Update { entry: record; default(Idle); }
+        }
+    }
+
+    impl TupleWildcardActions for TupleWildcardActionContext<'_> {
+        fn charging(&mut self) {
+            self.log.push("exact Charging match".into());
+        }
+    }
+
+    impl TupleWildcardIdleActions for TupleWildcardActionContext<'_> {
+        fn idle(&mut self) {}
+    }
+
+    impl TupleWildcardUpdateActions for TupleWildcardActionContext<'_> {
+        fn record(&mut self) {
+            let label = match self.triggering_event().unwrap() {
+                Ev::Value(value) => format!("Value({value})"),
+                Ev::SelectSet(set) => format!("SelectSet({set:?})"),
+            };
+            self.log.push(label);
+        }
+    }
+
+    #[test]
+    fn tuple_wildcard_keeps_the_payload_and_falls_back_from_nested_matches() {
+        let mut machine = TupleWildcard::new(TestCtx::default());
+        machine.step(Duration::ZERO);
+
+        for event in [
+            Ev::Value(17),
+            Ev::SelectSet(PidSet::IgnitionOn),
+            Ev::SelectSet(PidSet::Charging),
+        ] {
+            machine.send(event).unwrap();
+            machine.step(Duration::ZERO);
+            assert_eq!(machine.current_state(), TupleWildcardState::Idle);
+        }
+        assert_eq!(
+            machine.context().logs(),
+            ["Value(17)", "SelectSet(IgnitionOn)", "exact Charging match"]
         );
     }
 }

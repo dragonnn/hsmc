@@ -118,6 +118,7 @@ pub enum Trigger {
 #[derive(Clone)]
 pub enum EventMatch {
     Variant,
+    TupleWildcard,
     Bind(EventPayload),
     NestedVariant { path: Path, ignore_field: bool },
 }
@@ -393,6 +394,7 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
     //   `Variant`                  — unit
     //   `Variant { a: T, b: U }`   — struct-style payload binding
     //   `Variant(a: T, b: U)`      — tuple-style payload binding
+    //   `Variant(_)`              — match a single-field tuple variant without binding it
     //   `Variant(Inner::Value)`    — match a single-field tuple variant
     if input.peek(Ident) {
         let fork = input.fork();
@@ -440,17 +442,16 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
     if input.peek(token::Paren) {
         let inner;
         parenthesized!(inner in input);
-        let event_match = if inner.peek(Token![::]) || inner.peek2(Token![::]) {
+        let event_match = if inner.peek(Token![_]) {
+            parse_tuple_wildcard(&inner)?;
+            EventMatch::TupleWildcard
+        } else if inner.peek(Token![::]) || inner.peek2(Token![::]) {
             let path = inner.call(Path::parse_mod_style)?;
             let ignore_field = inner.peek(token::Paren);
             if ignore_field {
                 let fields;
                 parenthesized!(fields in inner);
-                fields.parse::<Token![_]>()?;
-                fields.parse::<Option<Token![,]>>()?;
-                if !fields.is_empty() {
-                    return Err(fields.error("expected a single wildcard field"));
-                }
+                parse_tuple_wildcard(&fields)?;
             }
             if inner.peek(Token![,]) {
                 inner.parse::<Token![,]>()?;
@@ -475,6 +476,15 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
         "unexpected token after event variant name; \
          expected end of trigger, `(..)`, or `{ .. }`",
     ))
+}
+
+fn parse_tuple_wildcard(input: ParseStream) -> syn::Result<()> {
+    input.parse::<Token![_]>()?;
+    input.parse::<Option<Token![,]>>()?;
+    if !input.is_empty() {
+        return Err(input.error("expected a single wildcard field"));
+    }
+    Ok(())
 }
 
 fn parse_typed_fields(input: ParseStream) -> syn::Result<Vec<PayloadField>> {

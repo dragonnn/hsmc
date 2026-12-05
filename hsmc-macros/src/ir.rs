@@ -62,8 +62,7 @@ pub enum VariantKind {
 pub struct EventVariantIr {
     pub name: Ident,
     pub kind: VariantKind,
-    /// Number of fields in the variant (known only when the statechart
-    /// declares a payload binding or matches a nested variant).
+    /// Number of fields inferred from the variant's payload pattern.
     pub field_count: Option<usize>,
     pub nested_variant: Option<NestedVariantIr>,
 }
@@ -497,6 +496,10 @@ fn lower_body(
             } => {
                 let (id, payload) = match event_match {
                     EventMatch::Variant => (intern_event(ir, variant, None)?, None),
+                    EventMatch::TupleWildcard => (
+                        intern_event(ir, variant, Some((PayloadKind::Tuple, 1)))?,
+                        None,
+                    ),
                     EventMatch::Bind(payload) => (
                         intern_event(ir, variant, Some((payload.kind, payload.fields.len())))?,
                         Some(payload.clone()),
