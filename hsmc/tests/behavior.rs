@@ -2369,7 +2369,6 @@ mod nested_event_variants {
     #[derive(Debug, Clone)]
     pub enum Ev {
         SelectSet(PidSet),
-        Value(u8),
     }
 
     #[derive(Default)]
@@ -2479,6 +2478,16 @@ mod nested_event_variants {
                 "Debug(42) visit 3"
             ],
         );
+    }
+}
+
+mod outer_tuple_wildcard {
+    use super::{nested_event_variants::PidSet, *};
+
+    #[derive(Debug, Clone)]
+    pub enum Ev {
+        SelectSet(PidSet),
+        Value(u8),
     }
 
     statechart! {
