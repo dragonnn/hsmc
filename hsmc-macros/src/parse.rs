@@ -120,7 +120,41 @@ pub enum EventMatch {
     Variant,
     TupleWildcard,
     Bind(EventPayload),
-    NestedVariant { path: Path, ignore_field: bool },
+    NestedVariant {
+        pattern: NestedPattern,
+        binding: Option<PayloadField>,
+    },
+}
+
+/// A path through single-field tuple variants and named struct fields.
+/// The dispatch key ignores the leaf binding so wildcard and typed handlers
+/// for the same shape share an event ID.
+#[derive(Clone, PartialEq, Eq)]
+pub enum NestedPattern {
+    Unit(Path),
+    Tuple(Path, Box<Self>),
+    Struct(Path, Ident, Box<Self>),
+    Leaf,
+}
+
+impl NestedPattern {
+    pub fn tokens(&self, binding: Option<&Ident>) -> proc_macro2::TokenStream {
+        match self {
+            Self::Unit(path) => quote::quote!(#path),
+            Self::Tuple(path, inner) => {
+                let inner = inner.tokens(binding);
+                quote::quote!(#path(#inner))
+            }
+            Self::Struct(path, field, inner) => {
+                let inner = inner.tokens(binding);
+                quote::quote!(#path { #field: #inner, .. })
+            }
+            Self::Leaf => match binding {
+                Some(name) => quote::quote!(#name),
+                None => quote::quote!(_),
+            },
+        }
+    }
 }
 
 /// Typed payload bindings attached to an event-variant trigger.
@@ -445,21 +479,17 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
         let event_match = if inner.peek(Token![_]) {
             parse_tuple_wildcard(&inner)?;
             EventMatch::TupleWildcard
-        } else if inner.peek(Token![::]) || inner.peek2(Token![::]) {
-            let path = inner.call(Path::parse_mod_style)?;
-            let ignore_field = inner.peek(token::Paren);
-            if ignore_field {
-                let fields;
-                parenthesized!(fields in inner);
-                parse_tuple_wildcard(&fields)?;
-            }
-            if inner.peek(Token![,]) {
-                inner.parse::<Token![,]>()?;
-            }
+        } else if inner.peek(Token![::])
+            || inner.peek2(Token![::])
+            || inner.peek2(token::Brace)
+            || inner.peek2(token::Paren)
+        {
+            let (pattern, binding) = parse_nested_pattern(&inner)?;
+            inner.parse::<Option<Token![,]>>()?;
             if !inner.is_empty() {
-                return Err(inner.error("expected a single nested enum variant path"));
+                return Err(inner.error("expected a single nested pattern"));
             }
-            EventMatch::NestedVariant { path, ignore_field }
+            EventMatch::NestedVariant { pattern, binding }
         } else {
             EventMatch::Bind(EventPayload {
                 kind: PayloadKind::Tuple,
@@ -476,6 +506,46 @@ fn parse_trigger(input: ParseStream) -> syn::Result<Trigger> {
         "unexpected token after event variant name; \
          expected end of trigger, `(..)`, or `{ .. }`",
     ))
+}
+
+fn parse_nested_pattern(input: ParseStream) -> syn::Result<(NestedPattern, Option<PayloadField>)> {
+    if input.peek(Token![_]) {
+        input.parse::<Token![_]>()?;
+        return Ok((NestedPattern::Leaf, None));
+    }
+    if input.peek(Ident) && input.peek2(Token![:]) && !input.peek2(Token![::]) {
+        let name = input.parse()?;
+        input.parse::<Token![:]>()?;
+        let ty = input.parse()?;
+        return Ok((NestedPattern::Leaf, Some(PayloadField { name, ty })));
+    }
+
+    let path = input.call(Path::parse_mod_style)?;
+    let fields;
+    if input.peek(token::Paren) {
+        parenthesized!(fields in input);
+        let (inner, binding) = parse_nested_pattern(&fields)?;
+        fields.parse::<Option<Token![,]>>()?;
+        if !fields.is_empty() {
+            return Err(fields.error("expected a single nested field"));
+        }
+        Ok((NestedPattern::Tuple(path, Box::new(inner)), binding))
+    } else if input.peek(token::Brace) {
+        braced!(fields in input);
+        let field = fields.parse()?;
+        fields.parse::<Token![:]>()?;
+        let (inner, binding) = parse_nested_pattern(&fields)?;
+        fields.parse::<Token![,]>()?;
+        fields.parse::<Token![..]>()?;
+        Ok((NestedPattern::Struct(path, field, Box::new(inner)), binding))
+    } else if path.get_ident().is_some() {
+        Err(syn::Error::new_spanned(
+            path,
+            "qualify a unit variant or give the binding a type",
+        ))
+    } else {
+        Ok((NestedPattern::Unit(path), None))
+    }
 }
 
 fn parse_tuple_wildcard(input: ParseStream) -> syn::Result<()> {

@@ -1,11 +1,11 @@
 //! Intermediate representation built from the parsed AST.
 
 use proc_macro2::Span;
-use syn::{Expr, Ident, Path, Type};
+use syn::{Expr, Ident, Type};
 
 use crate::parse::{
-    During, EventMatch, EventPayload, HandlerKind, PayloadField, PayloadKind, StateBody,
-    StatechartInput, Trigger,
+    During, EventMatch, EventPayload, HandlerKind, NestedPattern, PayloadField, PayloadKind,
+    StateBody, StatechartInput, Trigger,
 };
 
 pub struct Ir {
@@ -41,15 +41,8 @@ pub struct ActionIr {
     /// Typed parameters bound from an event payload. Empty for
     /// entry/exit/timer actions or actions triggered by unit-variant events.
     pub params: Vec<PayloadField>,
-    /// For param-bearing actions, every variant this action is registered
-    /// with (name + kind). Used by codegen to emit the dispatch match arm.
-    pub bound_variants: Vec<BoundVariant>,
-}
-
-#[derive(Clone)]
-pub struct BoundVariant {
-    pub name: Ident,
-    pub kind: PayloadKind,
+    /// Event IDs whose patterns bind the arguments for this action.
+    pub bound_variants: Vec<u16>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,22 +61,15 @@ pub struct EventVariantIr {
 }
 
 pub struct NestedVariantIr {
-    pub path: Path,
-    pub ignore_field: bool,
+    pub pattern: NestedPattern,
     pub fallback_id: u16,
 }
 
 impl EventVariantIr {
     pub fn display(&self) -> String {
         if let Some(nested) = &self.nested_variant {
-            let path = &nested.path;
-            let fields = if nested.ignore_field { "(_)" } else { "" };
-            format!(
-                "{}({}{})",
-                self.name,
-                quote::quote!(#path).to_string().replace(' ', ""),
-                fields
-            )
+            let pattern = nested.pattern.tokens(None);
+            format!("{}({})", self.name, pattern.to_string().replace(' ', ""))
         } else {
             self.name.to_string()
         }
@@ -272,8 +258,7 @@ fn intern_action_with_params(
     state_id: u16,
     i: &Ident,
     params: &[PayloadField],
-    variant: &Ident,
-    variant_kind: PayloadKind,
+    event_id: u16,
 ) -> syn::Result<u16> {
     if let Some(p) = ir
         .actions
@@ -300,16 +285,8 @@ fn intern_action_with_params(
                 ),
             ));
         }
-        // Add this variant to bound_variants if not already present.
-        let already = ir.actions[p]
-            .bound_variants
-            .iter()
-            .any(|bv| bv.name == *variant);
-        if !already {
-            ir.actions[p].bound_variants.push(BoundVariant {
-                name: variant.clone(),
-                kind: variant_kind,
-            });
+        if !ir.actions[p].bound_variants.contains(&event_id) {
+            ir.actions[p].bound_variants.push(event_id);
         }
         return Ok(p as u16);
     }
@@ -317,10 +294,7 @@ fn intern_action_with_params(
         state_id,
         name: i.clone(),
         params: params.to_vec(),
-        bound_variants: vec![BoundVariant {
-            name: variant.clone(),
-            kind: variant_kind,
-        }],
+        bound_variants: vec![event_id],
     });
     Ok((ir.actions.len() - 1) as u16)
 }
@@ -415,16 +389,14 @@ fn intern_event(ir: &mut Ir, i: &Ident, fields: Option<(PayloadKind, usize)>) ->
 fn intern_nested_variant(
     ir: &mut Ir,
     variant: &Ident,
-    path: &Path,
-    ignore_field: bool,
+    pattern: &NestedPattern,
 ) -> syn::Result<u16> {
     let fallback_id = intern_event(ir, variant, Some((PayloadKind::Tuple, 1)))?;
     if let Some(id) = ir.event_variants.iter().position(|event| {
-        event.nested_variant.as_ref().is_some_and(|nested| {
-            nested.fallback_id == fallback_id
-                && nested.path == *path
-                && nested.ignore_field == ignore_field
-        })
+        event
+            .nested_variant
+            .as_ref()
+            .is_some_and(|nested| nested.fallback_id == fallback_id && nested.pattern == *pattern)
     }) {
         return Ok(id as u16);
     }
@@ -435,8 +407,7 @@ fn intern_nested_variant(
         kind: VariantKind::Tuple,
         field_count: Some(1),
         nested_variant: Some(NestedVariantIr {
-            path: path.clone(),
-            ignore_field,
+            pattern: pattern.clone(),
             fallback_id,
         }),
     });
@@ -504,9 +475,12 @@ fn lower_body(
                         intern_event(ir, variant, Some((payload.kind, payload.fields.len())))?,
                         Some(payload.clone()),
                     ),
-                    EventMatch::NestedVariant { path, ignore_field } => (
-                        intern_nested_variant(ir, variant, path, *ignore_field)?,
-                        None,
+                    EventMatch::NestedVariant { pattern, binding } => (
+                        intern_nested_variant(ir, variant, pattern)?,
+                        binding.clone().map(|field| EventPayload {
+                            kind: PayloadKind::Tuple,
+                            fields: vec![field],
+                        }),
                     ),
                 };
                 TriggerIr::Event(id, variant.clone(), payload)
@@ -600,14 +574,9 @@ fn classify_target(
     } else {
         // Action handler.
         let aid = match trig {
-            TriggerIr::Event(_, variant, Some(payload)) => intern_action_with_params(
-                ir,
-                state_id,
-                target,
-                &payload.fields,
-                variant,
-                payload.kind,
-            )?,
+            TriggerIr::Event(id, _, Some(payload)) => {
+                intern_action_with_params(ir, state_id, target, &payload.fields, *id)?
+            }
             _ => intern_action_unit(ir, state_id, target)?,
         };
         Ok(HandlerKindIr::Action(aid, target.clone()))

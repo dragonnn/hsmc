@@ -158,6 +158,13 @@ For nested-state hierarchies, `emit(...)`, `terminate`, and
   Within each state, the nested match takes precedence over a handler
   for the whole `SelectSet` variant. The search still starts at the
   innermost active state.
+- **Nested payload bindings.** Follow a single field through structs and
+  tuple variants with a typed binding at the leaf. For example,
+  `on(Received(Message { frame: Frame::Modem(Report::Fix(fix: Fix)), .. })) => update_time;`
+  passes a cloned `Fix` to the action. Each struct pattern selects one named
+  field and uses `..` for the rest. Use `_` in place of the typed binding
+  for a transition or an action without arguments. Both forms match the
+  same events and take precedence over the outer `Received` handler.
 - **Timers as first-class triggers.** `on(after 5s) => Next;` for a
   one-shot, `on(every 100ms) => tick;` for periodic. Armed when the
   declaring state is entered, cancelled when it's exited — no

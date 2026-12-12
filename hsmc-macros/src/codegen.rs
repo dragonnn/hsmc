@@ -2,11 +2,10 @@
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
-use syn::spanned::Spanned;
 use syn::Ident;
 
 use crate::ir::{HandlerKindIr, Ir, StateIr, TriggerIr, VariantKind};
-use crate::parse::{During, PayloadKind};
+use crate::parse::During;
 
 /// FNV-1a 64-bit hash of a chart's structural fingerprint. Stable across
 /// rebuilds of the same chart definition; differs whenever any structural
@@ -1545,11 +1544,18 @@ pub fn generate(ir: &Ir) -> TokenStream {
             quote! { #call(#context)#action_await; }
         } else {
             let binds: Vec<_> = a.params.iter().map(|field| &field.name).collect();
-            let variant_arms = a.bound_variants.iter().map(|bv| {
-                let variant = &bv.name;
-                let pattern = match bv.kind {
-                    PayloadKind::Tuple => quote! { #ev_ty::#variant(#(#binds),*) },
-                    PayloadKind::Struct => quote! { #ev_ty::#variant { #(#binds),* } },
+            let variant_arms = a.bound_variants.iter().map(|&id| {
+                let event = &ir.event_variants[id as usize];
+                let variant = &event.name;
+                let pattern = if let Some(nested) = &event.nested_variant {
+                    let inner = nested.pattern.tokens(Some(binds[0]));
+                    quote! { #ev_ty::#variant(#inner) }
+                } else {
+                    match event.kind {
+                        VariantKind::Tuple => quote! { #ev_ty::#variant(#(#binds),*) },
+                        VariantKind::Struct => quote! { #ev_ty::#variant { #(#binds),* } },
+                        VariantKind::Unit => unreachable!("unit events cannot bind payloads"),
+                    }
                 };
                 quote! {
                     #pattern => { #call(#context, #(#binds.clone()),*)#action_await; }
@@ -1621,9 +1627,8 @@ pub fn generate(ir: &Ir) -> TokenStream {
             let i = i as u16;
             let name = &v.name;
             if let Some(nested) = &v.nested_variant {
-                let path = &nested.path;
-                let fields = nested.ignore_field.then(|| quote! { (_) });
-                let pat = quote_spanned! {path.span()=> #ev_ty::#name(#path #fields) };
+                let inner = nested.pattern.tokens(None);
+                let pat = quote_spanned! {name.span()=> #ev_ty::#name(#inner) };
                 return quote! { #[deny(unreachable_patterns)] #pat => #i, };
             }
             let pat = match v.kind {

@@ -2545,3 +2545,81 @@ mod outer_tuple_wildcard {
         );
     }
 }
+
+mod nested_struct_patterns {
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    pub enum Ev {
+        Received(Message),
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Message {
+        frame: Frame,
+        id: u8,
+    }
+
+    #[derive(Debug, Clone)]
+    enum Frame {
+        Modem(Report),
+        Other,
+    }
+
+    #[derive(Debug, Clone)]
+    enum Report {
+        Fix(String),
+        Status(String),
+        Ping,
+    }
+
+    statechart! {
+        Receiver {
+            context: TestCtx;
+            events: Ev;
+            default(Idle);
+            on(Received(msg: Message)) => fallback;
+            on(Received(Message { frame: Frame::Modem(Report::Fix(value: String)), .. })) => record;
+            on(Received(Message { frame: Frame::Modem(Report::Fix(_)), .. })) => saw_fix;
+            on(Received(Message { frame: Frame::Modem(Report::Status(value: String)), .. })) => record;
+            state Idle { entry: start; }
+        }
+    }
+
+    impl ReceiverIdleActions for ReceiverActionContext<'_> {
+        fn start(&mut self) {}
+    }
+
+    impl ReceiverActions for ReceiverActionContext<'_> {
+        fn fallback(&mut self, msg: Message) {
+            self.log.push(format!("other {}", msg.id));
+        }
+        fn record(&mut self, value: String) {
+            self.log.push(value);
+        }
+        fn saw_fix(&mut self) {
+            self.log.push("fix".into());
+        }
+    }
+
+    #[test]
+    fn typed_leaf_and_wildcard_share_dispatch_without_running_outer_fallback() {
+        let mut machine = Receiver::new(TestCtx::default());
+        machine.step(Duration::ZERO);
+        for frame in [
+            Frame::Modem(Report::Fix("UTC".into())),
+            Frame::Modem(Report::Status("OK".into())),
+            Frame::Modem(Report::Ping),
+            Frame::Other,
+        ] {
+            machine
+                .send(Ev::Received(Message { frame, id: 7 }))
+                .unwrap();
+            machine.step(Duration::ZERO);
+        }
+        assert_eq!(
+            machine.context().logs(),
+            ["UTC", "fix", "OK", "other 7", "other 7"]
+        );
+    }
+}
